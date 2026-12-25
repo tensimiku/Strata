@@ -125,6 +125,9 @@ void print_usage() {
         "  --elastic 0|1          Enable CUDA VMM elastic KV <-> experts VRAM borrowing (default: 0)\n"
         "  --kv-init N            Initial mapped KV tokens when --elastic 1 (default: 4096)\n"
         "  --kv bf16|q8_0|q4_0    DSA K/V cache quantization format (default: bf16)\n"
+        "  --conversation-cache-mib N        Host-RAM multi-conversation slot cache budget in MiB (default: 0 = off)\n"
+        "  --conversation-cache-slots N      Max parked conversations in host RAM (default: 8)\n"
+        "  --conversation-cache-min-tokens N Min live tokens before parking a conversation (default: 1024)\n"
         "  --promote N            Dynamic LRU expert promotion threshold in decode (default: 3, 0 = off)\n"
         "  --expert-profile P     Hot-expert preload profile: auto | off | PATH (default: auto)\n"
         "  --overlap 0|1          Shortcut MoE CPU/GPU overlap (default: 1)\n"
@@ -144,6 +147,8 @@ void print_usage() {
         "                         captured runs as before\n"
         "  --mtp-sample 0|1       Use MTP drafts for --temp > 0 too, via exact speculative sampling (default: 1)\n"
         "  --mmproj PATH          Pixtral GGUF vision projector (mmproj-q8_0.gguf)\n"
+        "  --mmproj-device DEV    Vision encoder device: gpu | cpu (alias: --vision-mode; default: gpu)\n"
+        "  --mmproj-threads N     CPU threads for --mmproj-device cpu (default: NCXV_THREADS or auto 70%% cap <= 16)\n"
         "  --image PATH           Image file to attach to --chat (requires --mmproj)\n"
         "  --lookup N             N-gram / suffix lookup min match (0 = off, 3 = recommended)\n"
         "  --lookup-max-t N       Max suffix lookup draft tokens 1..5 (default: 5)\n"
@@ -213,12 +218,21 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
+    const bool conv_on = opts.conv_cache_mib > 0;
+    const int conv_slots = conv_on ? std::max(1, opts.conv_cache_slots) : 0;
+    const int conv_min_tok = std::max(16, opts.conv_cache_min_tokens);
+    if (conv_on) {
+        std::fprintf(stderr, "[ncx] serve: host-RAM conversation cache ON (%d MiB, %d slots, min %d tokens)\n",
+                     opts.conv_cache_mib, conv_slots, conv_min_tok);
+    }
     std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
-                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
+                "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d "
+                "prefix_cache=1 conversation_cache_mib=%d conversation_cache_slots=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
-                (int)pl.mtp_loaded, (int)eng.has_mmproj());
+                (int)pl.mtp_loaded, (int)eng.has_mmproj(),
+                conv_on ? opts.conv_cache_mib : 0, conv_slots);
     std::printf("READY %d stop hold\n", eng.max_ctx());
     std::fflush(stdout);
 
@@ -423,7 +437,11 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         stopped_prefill = true;
                         break;
                     }
-                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err)) {
+                    if (!eng.encode_image_file(image_paths[k], enc_imgs[k].bf16, enc_imgs[k].tokens, err, is_stopped)) {
+                        if (err == "cancelled" || is_stopped()) {
+                            stopped_prefill = true;
+                            break;
+                        }
                         std::printf("ERR %s\n", err.c_str());
                         std::fflush(stdout);
                         img_encode_err = true;
@@ -463,6 +481,7 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
                         reused = 0;
                     }
                 } else {
+                    eng.park_live_conversation();
                     eng.reset_state();
                     reused = 0;
                 }
@@ -803,6 +822,9 @@ int main(int argc, char** argv) {
             opts.elastic = (v == "1" || v == "on" || v == "true");
         }
         else if (a == "--kv-init") opts.kv_init_tokens = std::max(256, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-mib") opts.conv_cache_mib = std::max(0, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-slots") opts.conv_cache_slots = std::max(1, std::atoi(nx().c_str()));
+        else if (a == "--conversation-cache-min-tokens") opts.conv_cache_min_tokens = std::max(0, std::atoi(nx().c_str()));
         else if (a == "--kv") {
             std::string v = nx();
             for (char& ch : v) ch = (char)std::tolower((unsigned char)ch);
@@ -830,6 +852,8 @@ int main(int argc, char** argv) {
         else if (a == "--cuda-graph") opts.cuda_graph = (std::atoi(nx().c_str()) != 0) ? 1 : 0;
         else if (a == "--mtp-sample") opts.mtp_sample = (std::atoi(nx().c_str()) != 0);
         else if (a == "--mmproj") opts.mmproj_path = nx();
+        else if (a == "--mmproj-device" || a == "--vision-mode") opts.mmproj_device = nx();
+        else if (a == "--mmproj-threads") opts.mmproj_threads = std::atoi(nx().c_str());
         else if (a == "--image") image_path = nx();
         else if (a == "--lookup") opts.lookup_min_match = std::atoi(nx().c_str());
         else if (a == "--lookup-max-t") opts.lookup_max_t = std::atoi(nx().c_str());

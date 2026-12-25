@@ -950,9 +950,41 @@ struct NcEngine::Impl {
         }
     }
 
+    struct ParkedConversation {
+        std::vector<int> tokens;
+        std::vector<int> mtp_tokens;
+        int saved_pos = 0;
+        int saved_mtp_pos = 0;
+        int prompt_len = 0;
+        uint64_t last_used = 0;
+        std::vector<PrefixCheckpoint> ckpts;
+        std::vector<uint8_t> dsa_kv;   // [num_dsa_layers * (kc + vc + ikc)]
+        std::vector<uint8_t> mtp_kv;   // [kc + vc + ikc] for saved_mtp_pos tokens when mtp loaded
+
+        size_t total_bytes() const {
+            size_t b = dsa_kv.size() + mtp_kv.size() +
+                       tokens.size() * sizeof(int) + mtp_tokens.size() * sizeof(int);
+            for (const auto& c : ckpts) {
+                b += c.tokens.size() * sizeof(int) + c.mtp_tokens.size() * sizeof(int) +
+                     c.saved_last_h.size() * sizeof(uint16_t);
+                for (const auto& g : c.gdp) {
+                    b += g.q_conv.size() + g.k_conv.size() + g.v_conv.size() + g.ssm.size();
+                }
+            }
+            return b;
+        }
+    };
+
     static constexpr size_t kMaxCheckpoints = 4;
     std::vector<PrefixCheckpoint> checkpoints;
     NcPrefixKvTracker prefix_kv;
+    std::vector<std::unique_ptr<ParkedConversation>> parked_convs;
+    size_t parked_bytes = 0;
+    uint64_t park_clock = 0;
+    uint64_t park_count = 0;
+    uint64_t restore_count = 0;
+    uint64_t park_evictions = 0;
+    int live_prompt_len = 0;
     std::unique_ptr<strata::spec::SuffixDrafter> suffix_drafter;
     size_t suffix_synced_len = 0;
     double mtp_accept_ema = 0.70;
@@ -3116,6 +3148,15 @@ void NcEngine::unload() {
     impl_->blocks.clear();
     impl_->gdp_states.clear();
     impl_->dsa_caches.clear();
+    impl_->checkpoints.clear();
+    impl_->prefix_kv.clear();
+    impl_->parked_convs.clear();
+    impl_->parked_bytes = 0;
+    impl_->park_clock = 0;
+    impl_->park_count = 0;
+    impl_->restore_count = 0;
+    impl_->park_evictions = 0;
+    impl_->live_prompt_len = 0;
     impl_->mtp = MtpWeights{};
     impl_->tok_emb_raw.reset();
     impl_->tok_emb_f32_tmp.clear();
@@ -4186,7 +4227,9 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         impl_->suffix_synced_len = 0;
     }
     if (!opts.mmproj_path.empty()) {
-        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err)) return false;
+        const bool mmproj_cpu = (opts.mmproj_device == "cpu" || opts.mmproj_device == "CPU");
+        const int mm_thr = opts.mmproj_threads > 0 ? opts.mmproj_threads : 0;
+        if (!impl_->mmproj.load(opts.mmproj_path, opts.gpu_ids[0], err, mmproj_cpu, mm_thr)) return false;
         if (impl_->mmproj.config().projection_dim != cfg_.dim) {
             err = "mmproj projection_dim (" + std::to_string(impl_->mmproj.config().projection_dim) +
                   ") != model dim (" + std::to_string(cfg_.dim) + ")";
@@ -4232,6 +4275,7 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
 void NcEngine::reset_state() {
     cur_pos_ = 0;
     active_tokens_.clear();
+    impl_->live_prompt_len = 0;
     if (impl_->suffix_drafter) {
         impl_->suffix_drafter->reset();
         impl_->suffix_synced_len = 0;
@@ -4259,7 +4303,8 @@ void NcEngine::reset_state() {
     }
 }
 
-bool NcEngine::save_prefix_checkpoint() {
+bool NcEngine::capture_live_checkpoint(void* out_cp_ptr) {
+    auto& cp = *static_cast<Impl::PrefixCheckpoint*>(out_cp_ptr);
     std::string err;
     if (cur_pos_ <= 0 || (int)active_tokens_.size() != cur_pos_) return false;
     if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
@@ -4271,7 +4316,7 @@ bool NcEngine::save_prefix_checkpoint() {
         return false;
     }
 
-    Impl::PrefixCheckpoint cp;
+    cp = Impl::PrefixCheckpoint{};
     cp.pos = cur_pos_;
     cp.mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
     cp.tokens = active_tokens_;
@@ -4313,6 +4358,49 @@ bool NcEngine::save_prefix_checkpoint() {
         NC_CUDA_CHECK(cudaSetDevice(g.dev_id));
         NC_CUDA_CHECK(cudaStreamSynchronize(g.stream));
     }
+    return true;
+}
+
+bool NcEngine::restore_checkpoint_gdp(const void* cp_ptr, size_t* h2d_bytes_out, std::string& err) {
+    const auto& cp = *static_cast<const Impl::PrefixCheckpoint*>(cp_ptr);
+    const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
+    const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
+    const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
+    const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    size_t h2d = 0;
+
+    auto cuda_chk = [&](cudaError_t ce) -> bool {
+        if (ce == cudaSuccess) return true;
+        err = std::string("reuse_prefix CUDA error: ") + cudaGetErrorString(ce);
+        return false;
+    };
+
+    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+        const auto& bw = impl_->blocks[(size_t)b];
+        if (bw.spec.mixer != MixerKind::GDP) continue;
+        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+        if (!cuda_chk(cudaSetDevice(g.dev_id))) return false;
+        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
+        const auto& snap = cp.gdp[(size_t)bw.spec.gdp_idx];
+        if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream))) return false;
+        if (!cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream))) return false;
+        if (!cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream))) return false;
+        if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return false;
+        h2d += q_bytes + k_bytes + v_bytes + s_bytes;
+    }
+
+    auto& gl = impl_->gpus.back();
+    if (!cuda_chk(cudaSetDevice(gl.dev_id))) return false;
+    if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, cp.saved_last_h.data(),
+                                  (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return false;
+    h2d += (size_t)cfg_.dim * 2;
+    if (h2d_bytes_out) *h2d_bytes_out = h2d;
+    return true;
+}
+
+bool NcEngine::save_prefix_checkpoint() {
+    Impl::PrefixCheckpoint cp;
+    if (!capture_live_checkpoint(&cp)) return false;
 
     for (auto& existing : impl_->checkpoints) {
         if (existing.pos == cp.pos && existing.tokens == cp.tokens) {
@@ -4327,15 +4415,213 @@ bool NcEngine::save_prefix_checkpoint() {
     return true;
 }
 
+bool NcEngine::park_live_locked(const void* protect_ptr) {
+    if (!impl_ || opts_.conv_cache_mib <= 0) return false;
+    const auto* protect = static_cast<const Impl::ParkedConversation*>(protect_ptr);
+    const int conv_slots = std::max(1, opts_.conv_cache_slots);
+    const int conv_min_tokens = std::max(16, opts_.conv_cache_min_tokens);
+    const size_t conv_cache_bytes = (size_t)opts_.conv_cache_mib * 1048576ULL;
+
+    if (cur_pos_ < conv_min_tokens || (int)active_tokens_.size() != cur_pos_) return false;
+    if ((int)impl_->prefix_kv.kv_tokens.size() < cur_pos_) return false;
+    for (int i = 0; i < cur_pos_; ++i) {
+        const int t = active_tokens_[(size_t)i];
+        if (t < 0 || impl_->prefix_kv.kv_tokens[(size_t)i] != t) return false; // skip image/divergent sequences
+    }
+    const int saved_mtp_pos = impl_->mtp.loaded ? impl_->mtp.pos : 0;
+    if (impl_->mtp.loaded &&
+        (saved_mtp_pos < 0 || saved_mtp_pos > cur_pos_ ||
+         saved_mtp_pos > (int)impl_->prefix_kv.mtp_kv_tokens.size())) {
+        return false;
+    }
+    if (opts_.elastic) {
+        const int need_mapped = std::max(cur_pos_, saved_mtp_pos);
+        for (const auto& g : impl_->gpus) {
+            if (!g.elastic_dsas.empty() && g.kv_mapped_tokens < need_mapped) return false;
+        }
+    }
+
+    const size_t len = (size_t)cur_pos_;
+    auto& parked = impl_->parked_convs;
+    // Exact duplicate already parked: refresh LRU timestamp without re-copying.
+    for (auto& pp : parked) {
+        if (pp->saved_pos == cur_pos_ && pp->tokens.size() == len &&
+            nc_lcp_len(pp->tokens.data(), len, active_tokens_.data(), len, len) == len) {
+            pp->last_used = ++impl_->park_clock;
+            return true;
+        }
+    }
+
+    // Collect valid checkpoints along the live trajectory (<= cur_pos_).
+    std::vector<const Impl::PrefixCheckpoint*> carry;
+    bool has_end = false;
+    for (const auto& c : impl_->checkpoints) {
+        if (c.pos < 16 || c.pos > cur_pos_) continue;
+        if (impl_->mtp.loaded && c.mtp_pos > saved_mtp_pos) continue;
+        if (!impl_->prefix_kv.checkpoint_valid(c, impl_->mtp.loaded)) continue;
+        if (nc_lcp_len(c.tokens.data(), c.tokens.size(), active_tokens_.data(), len, c.tokens.size()) < c.tokens.size()) {
+            continue;
+        }
+        carry.push_back(&c);
+        if (c.pos == cur_pos_ && (!impl_->mtp.loaded || c.mtp_pos == saved_mtp_pos)) has_end = true;
+    }
+
+    // Exact host-RAM requirement for the new parked snapshot.
+    const size_t kv_rb = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
+    const size_t dsa_lb = nc_conv_dsa_layer_bytes(cur_pos_, cfg_.head_dim, cfg_.dsa_head_dim, opts_.kv_type);
+    const size_t mtp_b = (impl_->mtp.loaded && saved_mtp_pos > 0)
+        ? nc_conv_dsa_layer_bytes(saved_mtp_pos, cfg_.head_dim, cfg_.dsa_head_dim, opts_.kv_type)
+        : 0;
+    const size_t gdp_b = nc_conv_gdp_ckpt_bytes(cfg_);
+    size_t need = (size_t)cfg_.num_dsa_layers * dsa_lb + mtp_b +
+                  len * sizeof(int) + (size_t)saved_mtp_pos * sizeof(int);
+    for (const auto* c : carry) {
+        need += gdp_b + c->tokens.size() * sizeof(int) + c->mtp_tokens.size() * sizeof(int);
+    }
+    if (!has_end) {
+        need += gdp_b + len * sizeof(int) + (size_t)saved_mtp_pos * sizeof(int);
+    }
+    const size_t protect_bytes = protect ? protect->total_bytes() : 0;
+    if (need > conv_cache_bytes || protect_bytes + need > conv_cache_bytes ||
+        (protect != nullptr && conv_slots <= 1)) {
+        return false;
+    }
+
+    // Drop superseded snapshots of the same conversation (strict prefix OR thinking-stripped prompt prefix, #10551).
+    for (size_t i = 0; i < parked.size();) {
+        if (parked[i].get() != protect &&
+            nc_conv_should_supersede(parked[i]->tokens, parked[i]->prompt_len, active_tokens_)) {
+            impl_->parked_bytes -= parked[i]->total_bytes();
+            parked.erase(parked.begin() + (long)i);
+        } else {
+            ++i;
+        }
+    }
+
+    // Evict LRU slots (never evicting `protect`) until both slot count and byte budget fit.
+    while ((int)parked.size() >= conv_slots || impl_->parked_bytes + need > conv_cache_bytes) {
+        const size_t victim = nc_conv_select_lru_victim(parked, protect);
+        if (victim == parked.size()) return false;
+        impl_->parked_bytes -= parked[victim]->total_bytes();
+        parked.erase(parked.begin() + (long)victim);
+        ++impl_->park_evictions;
+    }
+
+    const auto tp0 = std::chrono::steady_clock::now();
+    std::unique_ptr<Impl::ParkedConversation> p;
+    try {
+        p = std::make_unique<Impl::ParkedConversation>();
+        p->saved_pos = cur_pos_;
+        p->saved_mtp_pos = saved_mtp_pos;
+        p->tokens = active_tokens_;
+        if (impl_->mtp.loaded && saved_mtp_pos > 0) {
+            p->mtp_tokens.assign(impl_->prefix_kv.mtp_kv_tokens.begin(),
+                                 impl_->prefix_kv.mtp_kv_tokens.begin() + saved_mtp_pos);
+        }
+        p->ckpts.reserve(carry.size() + (has_end ? 0 : 1));
+        for (const auto* c : carry) p->ckpts.push_back(*c);
+        if (!has_end) {
+            Impl::PrefixCheckpoint end_cp;
+            if (!capture_live_checkpoint(&end_cp)) return false;
+            p->ckpts.push_back(std::move(end_cp));
+        }
+
+        const size_t kc_b  = (size_t)cur_pos_ * kv_rb;
+        const size_t vc_b  = kc_b;
+        const size_t ikc_b = (size_t)cur_pos_ * (size_t)cfg_.dsa_head_dim * 2;
+        p->dsa_kv.resize((size_t)cfg_.num_dsa_layers * dsa_lb);
+
+        auto copy_ok = [](cudaError_t ce) -> bool {
+            if (ce == cudaSuccess) return true;
+            std::fprintf(stderr, "[nc] conv-cache: park D2H CUDA error: %s\n", cudaGetErrorString(ce));
+            return false;
+        };
+
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            const auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            uint8_t* dst = p->dsa_kv.data() + (size_t)bw.spec.dsa_idx * dsa_lb;
+            if (!copy_ok(cudaSetDevice(g.dev_id))) return false;
+            if (!copy_ok(cudaMemcpyAsync(dst,              dc.k_cache,     kc_b,  cudaMemcpyDeviceToHost, g.stream))) return false;
+            if (!copy_ok(cudaMemcpyAsync(dst + kc_b,       dc.v_cache,     vc_b,  cudaMemcpyDeviceToHost, g.stream))) return false;
+            if (!copy_ok(cudaMemcpyAsync(dst + kc_b + vc_b, dc.idx_k_cache, ikc_b, cudaMemcpyDeviceToHost, g.stream))) return false;
+        }
+
+        if (impl_->mtp.loaded && saved_mtp_pos > 0) {
+            const size_t mkc_b  = (size_t)saved_mtp_pos * kv_rb;
+            const size_t mvc_b  = mkc_b;
+            const size_t mikc_b = (size_t)saved_mtp_pos * (size_t)cfg_.dsa_head_dim * 2;
+            p->mtp_kv.resize(mtp_b);
+            auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+            const auto& mdc = impl_->mtp.cache;
+            if (!copy_ok(cudaSetDevice(gm.dev_id))) return false;
+            if (!copy_ok(cudaMemcpyAsync(p->mtp_kv.data(),                  mdc.k_cache,     mkc_b,  cudaMemcpyDeviceToHost, gm.stream))) return false;
+            if (!copy_ok(cudaMemcpyAsync(p->mtp_kv.data() + mkc_b,          mdc.v_cache,     mvc_b,  cudaMemcpyDeviceToHost, gm.stream))) return false;
+            if (!copy_ok(cudaMemcpyAsync(p->mtp_kv.data() + mkc_b + mvc_b,  mdc.idx_k_cache, mikc_b, cudaMemcpyDeviceToHost, gm.stream))) return false;
+        }
+
+        for (auto& g : impl_->gpus) {
+            if (!copy_ok(cudaSetDevice(g.dev_id))) return false;
+            if (!copy_ok(cudaStreamSynchronize(g.stream))) return false;
+        }
+    } catch (const std::bad_alloc&) {
+        std::fprintf(stderr, "[nc] conv-cache: host OOM parking %d tokens (%.1f MiB)\n",
+                     cur_pos_, need / 1048576.0);
+        return false;
+    }
+
+    p->prompt_len = (impl_->live_prompt_len > 0 && impl_->live_prompt_len <= cur_pos_)
+                        ? impl_->live_prompt_len : cur_pos_;
+    p->last_used = ++impl_->park_clock;
+    const size_t pb = p->total_bytes();
+    const size_t n_ck = p->ckpts.size();
+    impl_->parked_bytes += pb;
+    ++impl_->park_count;
+    parked.push_back(std::move(p));
+    const double park_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - tp0).count();
+    if (!opts_.quiet) {
+        std::fprintf(stderr, "[ncx] conv-cache: parked %d tokens (%zu ckpts, %.1f MiB) in %.1f ms; slots=%zu/%d used=%.1f/%d MiB evictions=%llu\n",
+                     cur_pos_, n_ck, pb / 1048576.0, park_ms, parked.size(), conv_slots,
+                     impl_->parked_bytes / 1048576.0, opts_.conv_cache_mib,
+                     (unsigned long long)impl_->park_evictions);
+    }
+    return true;
+}
+
+bool NcEngine::park_live_conversation() {
+    return park_live_locked(nullptr);
+}
+
+NcConvCacheStats NcEngine::conv_cache_stats() const {
+    NcConvCacheStats st;
+    st.budget_mib = std::max(0, opts_.conv_cache_mib);
+    st.max_slots = (opts_.conv_cache_mib > 0) ? std::max(1, opts_.conv_cache_slots) : 0;
+    if (impl_) {
+        st.parked_slots = (int)impl_->parked_convs.size();
+        st.parked_bytes = impl_->parked_bytes;
+        st.parks = impl_->park_count;
+        st.restores = impl_->restore_count;
+        st.evictions = impl_->park_evictions;
+    }
+    return st;
+}
+
 int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& err) {
-    (void)err;
+    const bool conv_on = (opts_.conv_cache_mib > 0);
     if (!token_ids || prompt_len <= 1) {
+        if (conv_on) park_live_locked(nullptr);
         reset_state();
+        impl_->live_prompt_len = std::max(0, prompt_len);
         return 0;
     }
     const int max_match = prompt_len - 1; // leave >= 1 token to forward for output logits
 
-    // Fast path: exact append onto active KV + GDP state (zero copy, zero rollback)
+    // 1. Check live exact append onto active KV + GDP state (zero copy, zero rollback)
+    bool live_exact = false;
+    int live_pos = 0;
     if (cur_pos_ > 0 && cur_pos_ <= max_match &&
         (int)active_tokens_.size() == cur_pos_ &&
         (int)impl_->prefix_kv.kv_tokens.size() >= cur_pos_ &&
@@ -4349,65 +4635,229 @@ int NcEngine::reuse_prefix(const int* token_ids, int prompt_len, std::string& er
                 break;
             }
         }
-        if (match) return cur_pos_;
+        if (match) {
+            live_exact = true;
+            live_pos = cur_pos_;
+        }
     }
 
-    // Search saved checkpoints for longest matching prefix <= max_match whose physical DSA & MTP KV is intact
-    const int best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
-        token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
-    const Impl::PrefixCheckpoint* best = (best_idx >= 0) ? &impl_->checkpoints[(size_t)best_idx] : nullptr;
-
-    if (!best) {
-        reset_state();
-        return 0;
+    // 2. Check live prefix checkpoints when not exact-appending
+    int best_idx = -1;
+    const Impl::PrefixCheckpoint* best = nullptr;
+    if (!live_exact) {
+        best_idx = impl_->prefix_kv.find_best_checkpoint_idx(
+            token_ids, max_match, impl_->mtp.loaded, impl_->checkpoints);
+        if (best_idx >= 0) {
+            best = &impl_->checkpoints[(size_t)best_idx];
+            live_pos = best->pos;
+        }
     }
 
-    const size_t q_bytes = (size_t)cfg_.gdp_q_dim() * 3 * 2;
-    const size_t k_bytes = (size_t)cfg_.gdp_k_dim() * 3 * 2;
-    const size_t v_bytes = (size_t)cfg_.gdp_v_dim() * 3 * 2;
-    const size_t s_bytes = (size_t)cfg_.gdp_n_v_heads * cfg_.gdp_v_head_dim * cfg_.gdp_qk_head_dim * sizeof(float);
+    // 3. Check host-RAM parked conversations (if enabled) for a strictly longer match than live
+    Impl::ParkedConversation* best_parked = nullptr;
+    const Impl::PrefixCheckpoint* best_parked_cp = nullptr;
+    if (conv_on) {
+        for (auto& pp : impl_->parked_convs) {
+            for (const auto& c : pp->ckpts) {
+                if (c.pos <= 0 || c.pos > max_match || c.pos > pp->saved_pos) continue;
+                if ((int)c.tokens.size() != c.pos) continue;
+                if (impl_->mtp.loaded) {
+                    if (c.mtp_pos < 0 || c.mtp_pos > pp->saved_mtp_pos ||
+                        (int)c.mtp_tokens.size() != c.mtp_pos) continue;
+                    if (c.mtp_pos > 0 && pp->mtp_kv.empty()) continue;
+                }
+                if (best_parked_cp && c.pos <= best_parked_cp->pos) continue;
+                if (nc_lcp_len(c.tokens.data(), c.tokens.size(), token_ids, (size_t)max_match, c.tokens.size()) < c.tokens.size()) {
+                    continue;
+                }
+                best_parked = pp.get();
+                best_parked_cp = &c;
+            }
+        }
+    }
 
-    auto cuda_chk = [&](cudaError_t ce) -> bool {
-        if (ce == cudaSuccess) return true;
-        err = std::string("reuse_prefix CUDA error: ") + cudaGetErrorString(ce);
-        reset_state();
-        return false;
+    const bool use_parked = (best_parked != nullptr && best_parked_cp != nullptr && best_parked_cp->pos > live_pos);
+
+    // Fast path: live exact append wins
+    if (live_exact && !use_parked) {
+        impl_->live_prompt_len = prompt_len;
+        return cur_pos_;
+    }
+
+    auto sync_all_gpus = [&]() -> bool {
+        for (auto& g : impl_->gpus) {
+            cudaError_t ce = cudaSetDevice(g.dev_id);
+            if (ce == cudaSuccess) ce = cudaStreamSynchronize(g.stream);
+            if (ce != cudaSuccess) {
+                err = std::string("reuse_prefix CUDA error: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+        return true;
     };
 
-    for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
-        const auto& bw = impl_->blocks[(size_t)b];
-        if (bw.spec.mixer != MixerKind::GDP) continue;
-        auto& g = impl_->gpus[(size_t)bw.gpu_slot];
-        if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
-        auto& gs = impl_->gdp_states[(size_t)bw.spec.gdp_idx];
-        const auto& snap = best->gdp[(size_t)bw.spec.gdp_idx];
-        if (!cuda_chk(cudaMemcpyAsync(gs.q_conv, snap.q_conv.data(), q_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.k_conv, snap.k_conv.data(), k_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.v_conv, snap.v_conv.data(), v_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
-        if (!cuda_chk(cudaMemcpyAsync(gs.ssm,    snap.ssm.data(),    s_bytes, cudaMemcpyHostToDevice, g.stream))) return -1;
+    // Parked conversation hit: park live (protecting target), ensure elastic KV, H2D restore DSA + MTP + GDP
+    if (use_parked) {
+        best_parked->last_used = ++impl_->park_clock;
+        park_live_locked(best_parked);
+
+        const int restore_pos = best_parked_cp->pos;
+        const int restore_mtp_pos = impl_->mtp.loaded ? best_parked_cp->mtp_pos : 0;
+        const int need_kv = std::max(restore_pos, restore_mtp_pos);
+        const auto tr0 = std::chrono::steady_clock::now();
+
+        reset_state();
+        if (!impl_->ensure_kv_mapped(need_kv, cfg_, opts_, stats_, err)) {
+            impl_->prefix_kv.clear();
+            impl_->checkpoints.clear();
+            std::fprintf(stderr, "[ncx] elastic KV: out of memory restoring %d tokens (%s)\n",
+                         restore_pos, err.c_str());
+            return -1;
+        }
+
+        auto fail_restore = [&](cudaError_t ce) -> int {
+            err = std::string("conv-cache restore CUDA error: ") + cudaGetErrorString(ce);
+            reset_state();
+            impl_->prefix_kv.clear();
+            impl_->checkpoints.clear();
+            return -1;
+        };
+
+        const size_t kv_rb = nc_kv_row_bytes(cfg_.head_dim, opts_.kv_type);
+        const size_t saved_kc_b  = (size_t)best_parked->saved_pos * kv_rb;
+        const size_t saved_vc_b  = saved_kc_b;
+        const size_t saved_ikc_b = (size_t)best_parked->saved_pos * (size_t)cfg_.dsa_head_dim * 2;
+        const size_t saved_lb    = saved_kc_b + saved_vc_b + saved_ikc_b;
+        const size_t copy_kc_b   = (size_t)restore_pos * kv_rb;
+        const size_t copy_vc_b   = copy_kc_b;
+        const size_t copy_ikc_b  = (size_t)restore_pos * (size_t)cfg_.dsa_head_dim * 2;
+        size_t h2d_bytes = 0;
+
+        for (int b = 0; b < (int)impl_->blocks.size(); ++b) {
+            const auto& bw = impl_->blocks[(size_t)b];
+            if (bw.spec.mixer != MixerKind::DSA_MQA) continue;
+            auto& g = impl_->gpus[(size_t)bw.gpu_slot];
+            auto& dc = impl_->dsa_caches[(size_t)bw.spec.dsa_idx];
+            const uint8_t* src = best_parked->dsa_kv.data() + (size_t)bw.spec.dsa_idx * saved_lb;
+            cudaError_t ce = cudaSetDevice(g.dev_id);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(dc.k_cache,     src,                         copy_kc_b,  cudaMemcpyHostToDevice, g.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(dc.v_cache,     src + saved_kc_b,            copy_vc_b,  cudaMemcpyHostToDevice, g.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(dc.idx_k_cache, src + saved_kc_b + saved_vc_b, copy_ikc_b, cudaMemcpyHostToDevice, g.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            h2d_bytes += copy_kc_b + copy_vc_b + copy_ikc_b;
+        }
+
+        if (impl_->mtp.loaded && restore_mtp_pos > 0) {
+            const size_t msaved_kc_b  = (size_t)best_parked->saved_mtp_pos * kv_rb;
+            const size_t msaved_vc_b  = msaved_kc_b;
+            const size_t mcopy_kc_b   = (size_t)restore_mtp_pos * kv_rb;
+            const size_t mcopy_vc_b   = mcopy_kc_b;
+            const size_t mcopy_ikc_b  = (size_t)restore_mtp_pos * (size_t)cfg_.dsa_head_dim * 2;
+            auto& gm = impl_->gpus[(size_t)impl_->mtp.gpu_slot];
+            auto& mdc = impl_->mtp.cache;
+            const uint8_t* msrc = best_parked->mtp_kv.data();
+            cudaError_t ce = cudaSetDevice(gm.dev_id);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(mdc.k_cache,     msrc,                               mcopy_kc_b,  cudaMemcpyHostToDevice, gm.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(mdc.v_cache,     msrc + msaved_kc_b,                 mcopy_vc_b,  cudaMemcpyHostToDevice, gm.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            ce = cudaMemcpyAsync(mdc.idx_k_cache, msrc + msaved_kc_b + msaved_vc_b,   mcopy_ikc_b, cudaMemcpyHostToDevice, gm.stream);
+            if (ce != cudaSuccess) return fail_restore(ce);
+            h2d_bytes += mcopy_kc_b + mcopy_vc_b + mcopy_ikc_b;
+        }
+
+        size_t gdp_h2d = 0;
+        if (!restore_checkpoint_gdp(best_parked_cp, &gdp_h2d, err) || !sync_all_gpus()) {
+            reset_state();
+            impl_->prefix_kv.clear();
+            impl_->checkpoints.clear();
+            return -1;
+        }
+        h2d_bytes += gdp_h2d;
+
+        cur_pos_ = restore_pos;
+        active_tokens_ = best_parked_cp->tokens;
+        impl_->prefix_kv.kv_tokens = best_parked_cp->tokens;
+        if (impl_->mtp.loaded) {
+            impl_->mtp.pos = restore_mtp_pos;
+            impl_->prefix_kv.mtp_kv_tokens = best_parked_cp->mtp_tokens;
+        } else {
+            impl_->prefix_kv.mtp_kv_tokens.clear();
+        }
+
+        impl_->checkpoints.clear();
+        for (const auto& c : best_parked->ckpts) {
+            if (c.pos <= restore_pos && (!impl_->mtp.loaded || c.mtp_pos <= restore_mtp_pos) &&
+                impl_->prefix_kv.checkpoint_valid(c, impl_->mtp.loaded)) {
+                impl_->checkpoints.push_back(c);
+            }
+        }
+        while (impl_->checkpoints.size() > Impl::kMaxCheckpoints) {
+            size_t smallest = 0;
+            for (size_t i = 1; i < impl_->checkpoints.size(); ++i) {
+                if (impl_->checkpoints[i].pos < impl_->checkpoints[smallest].pos) smallest = i;
+            }
+            impl_->checkpoints.erase(impl_->checkpoints.begin() + (long)smallest);
+        }
+
+        if (impl_->suffix_drafter) {
+            impl_->suffix_drafter->reset();
+            impl_->suffix_synced_len = 0;
+        }
+        impl_->mtp_accept_ema = 0.70;
+        impl_->mtp_eff_depth = opts_.mtp_depth;
+        impl_->mtp_cooldown = 0;
+        impl_->live_prompt_len = prompt_len;
+        ++impl_->restore_count;
+
+        const double restore_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - tr0).count();
+        if (!opts_.quiet) {
+            std::fprintf(stderr, "[ncx] conv-cache: restored %d tokens (%.1f MiB H2D) in %.1f ms\n",
+                         restore_pos, h2d_bytes / 1048576.0, restore_ms);
+        }
+        return restore_pos;
     }
 
-    auto& gl = impl_->gpus.back();
-    if (!cuda_chk(cudaSetDevice(gl.dev_id))) return -1;
-    if (!cuda_chk(cudaMemcpyAsync(gl.d_saved_last_h, best->saved_last_h.data(),
-                                  (size_t)cfg_.dim * 2, cudaMemcpyHostToDevice, gl.stream))) return -1;
-
-    for (auto& g : impl_->gpus) {
-        if (!cuda_chk(cudaSetDevice(g.dev_id))) return -1;
-        if (!cuda_chk(cudaStreamSynchronize(g.stream))) return -1;
+    // Live checkpoint hit: if live conversation diverges significantly past checkpoint (e.g., shared system prompt
+    // between two conversations), park live before overwriting its suffix.
+    if (best) {
+        if (conv_on && cur_pos_ > best->pos) {
+            const int conv_min_tokens = std::max(16, opts_.conv_cache_min_tokens);
+            const size_t lcp = nc_lcp_len(active_tokens_.data(), active_tokens_.size(),
+                                          token_ids, (size_t)prompt_len, active_tokens_.size());
+            if ((int)active_tokens_.size() - (int)lcp >= conv_min_tokens) {
+                park_live_locked(nullptr);
+            }
+        }
+        const auto& chosen = impl_->checkpoints[(size_t)best_idx];
+        if (!restore_checkpoint_gdp(&chosen, nullptr, err) || !sync_all_gpus()) {
+            reset_state();
+            return -1;
+        }
+        cur_pos_ = chosen.pos;
+        if (impl_->mtp.loaded) impl_->mtp.pos = chosen.mtp_pos;
+        active_tokens_ = chosen.tokens;
+        if (impl_->suffix_drafter) {
+            impl_->suffix_drafter->reset();
+            impl_->suffix_synced_len = 0;
+        }
+        impl_->mtp_accept_ema = 0.70;
+        impl_->mtp_eff_depth = opts_.mtp_depth;
+        impl_->mtp_cooldown = 0;
+        impl_->live_prompt_len = prompt_len;
+        return cur_pos_;
     }
 
-    cur_pos_ = best->pos;
-    if (impl_->mtp.loaded) impl_->mtp.pos = best->mtp_pos;
-    active_tokens_ = best->tokens;
-    if (impl_->suffix_drafter) {
-        impl_->suffix_drafter->reset();
-        impl_->suffix_synced_len = 0;
-    }
-    impl_->mtp_accept_ema = 0.70;
-    impl_->mtp_eff_depth = opts_.mtp_depth;
-    impl_->mtp_cooldown = 0;
-    return best->pos;
+    // Complete miss: park live conversation before resetting state.
+    if (conv_on) park_live_locked(nullptr);
+    reset_state();
+    impl_->live_prompt_len = prompt_len;
+    return 0;
 }
 
 bool NcEngine::forward_tokens(const int* token_ids, int T,
@@ -5048,15 +5498,17 @@ bool NcEngine::has_mmproj() const {
 }
 
 bool NcEngine::encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                                 int& out_tokens, std::string& err) const {
+                                 int& out_tokens, std::string& err,
+                                 const std::function<bool()>& cancel_fn) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err);
+    return impl_->mmproj.encode_image_file(path, out_bf16, out_tokens, err, cancel_fn);
 }
 
 bool NcEngine::encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                                int& out_tokens, std::string& err) const {
+                                int& out_tokens, std::string& err,
+                                const std::function<bool()>& cancel_fn) const {
     if (!has_mmproj()) { err = "mmproj not loaded (pass --mmproj PATH)"; return false; }
-    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err);
+    return impl_->mmproj.encode_image_url(url, out_bf16, out_tokens, err, cancel_fn);
 }
 
 }  // namespace strata::nemochonk

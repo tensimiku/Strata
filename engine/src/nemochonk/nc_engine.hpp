@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <random>
 #include <string>
@@ -48,7 +49,12 @@ struct NcEngineOpts {
     bool elastic = false;               // --elastic: CUDA VMM dynamic KV <-> experts borrowing
     int kv_init_tokens = 4096;          // --kv-init: initial mapped KV tokens when elastic=true
     NcKvType kv_type = NcKvType::BF16;  // --kv: DSA K/V cache format (bf16 | q8_0 | q4_0)
+    int conv_cache_mib = 0;             // --conversation-cache-mib N: host-RAM conversation slot cache budget in MiB (0 = off)
+    int conv_cache_slots = 8;           // --conversation-cache-slots N: max parked conversations in host RAM (default 8)
+    int conv_cache_min_tokens = 1024;   // --conversation-cache-min-tokens N: min live tokens to park (default 1024)
     std::string mmproj_path;            // --mmproj PATH: optional GGUF Pixtral vision projector
+    std::string mmproj_device = "gpu";  // --mmproj-device gpu|cpu (alias --vision-mode): run mmproj on GPU or CPU (0 VRAM)
+    int mmproj_threads = 0;             // --mmproj-threads N: CPU threads for mmproj (0 = NCXV_THREADS or auto 70% cap <= 16)
     std::string dump_taps_dir;          // optional directory to dump FP32 layer taps for parity checks
     bool quiet = false;
 };
@@ -97,6 +103,72 @@ struct NcPlacementSummary {
     bool eprof_loaded = false;
 };
 
+
+struct NcConvCacheStats {
+    int budget_mib = 0;
+    int max_slots = 0;
+    int parked_slots = 0;
+    size_t parked_bytes = 0;
+    uint64_t parks = 0;
+    uint64_t restores = 0;
+    uint64_t evictions = 0;
+};
+
+// Pure helpers for Host-RAM multi-conversation slot parking (shared by NcEngine and unit tests).
+inline size_t nc_lcp_len(const int* a, size_t na, const int* b, size_t nb, size_t limit) {
+    const size_t n = std::min(limit, std::min(na, nb));
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) ++i;
+    return i;
+}
+
+inline size_t nc_conv_dsa_layer_bytes(int pos, int head_dim, int dsa_head_dim, NcKvType kv_type) {
+    if (pos <= 0) return 0;
+    const size_t kv_rb = nc_kv_row_bytes(head_dim, kv_type);
+    return (size_t)pos * (2 * kv_rb + (size_t)dsa_head_dim * 2);
+}
+
+inline size_t nc_conv_gdp_ckpt_bytes(const NcConfig& cfg) {
+    const size_t q_bytes = (size_t)cfg.gdp_q_dim() * 3 * 2;
+    const size_t k_bytes = (size_t)cfg.gdp_k_dim() * 3 * 2;
+    const size_t v_bytes = (size_t)cfg.gdp_v_dim() * 3 * 2;
+    const size_t s_bytes = (size_t)cfg.gdp_n_v_heads * (size_t)cfg.gdp_v_head_dim *
+                           (size_t)cfg.gdp_qk_head_dim * sizeof(float);
+    return (size_t)cfg.num_gdp_layers * (q_bytes + k_bytes + v_bytes + s_bytes) +
+           (size_t)cfg.dim * sizeof(uint16_t);
+}
+
+// Decide whether a newly parked conversation `live_tokens` supersedes an older parked snapshot of the same
+// conversation: either `parked_tokens` is a strict prefix of `live_tokens`, OR `parked_tokens[0..parked_prompt_len)`
+// is a strict prefix of `live_tokens` (covers follow-up turns after the client strips the prior [THINK]...[/THINK]
+// block, matching ncx_serve.inc #10551).
+inline bool nc_conv_should_supersede(const std::vector<int>& parked_tokens, int parked_prompt_len,
+                                     const std::vector<int>& live_tokens) {
+    const size_t len = live_tokens.size();
+    if (parked_tokens.size() == len &&
+        nc_lcp_len(parked_tokens.data(), len, live_tokens.data(), len, len) == len) {
+        return false; // exact duplicate is refreshed via dedup, not superseded
+    }
+    const bool strict_full = parked_tokens.size() < len &&
+                             nc_lcp_len(parked_tokens.data(), parked_tokens.size(),
+                                        live_tokens.data(), len, parked_tokens.size()) == parked_tokens.size();
+    const size_t plen = (parked_prompt_len > 0) ? (size_t)parked_prompt_len : 0;
+    const bool strict_prompt = plen > 0 && plen < len && plen <= parked_tokens.size() &&
+                               nc_lcp_len(parked_tokens.data(), parked_tokens.size(),
+                                          live_tokens.data(), len, plen) == plen;
+    return strict_full || strict_prompt;
+}
+
+// Select the least-recently-used evictable slot index in `parked`, skipping `protect`. Returns parked.size() if none.
+template <typename SlotPtrVec, typename SlotT>
+inline size_t nc_conv_select_lru_victim(const SlotPtrVec& parked, const SlotT* protect) {
+    size_t victim = parked.size();
+    for (size_t i = 0; i < parked.size(); ++i) {
+        if (parked[i].get() == protect) continue;
+        if (victim == parked.size() || parked[i]->last_used < parked[victim]->last_used) victim = i;
+    }
+    return victim;
+}
 
 // Tracks exact token IDs physically resident in trunk DSA KV caches and MTP KV cache so
 // prefix checkpoints are provably invalidated whenever physical KV slots are overwritten.
@@ -320,9 +392,16 @@ public:
     // Snapshot current KV+GDP state at cur_pos() into the prefix checkpoint ring (up to 4).
     bool save_prefix_checkpoint();
 
+    // Best-effort snapshot of the current live conversation into the host-RAM conversation slot cache (when enabled).
+    bool park_live_conversation();
+
+    // Host-RAM conversation slot cache telemetry.
+    NcConvCacheStats conv_cache_stats() const;
+
     // Reuse the longest matching KV+GDP prefix for `token_ids[0..prompt_len)` (always leaving >= 1
-    // token to evaluate for logits). Restores GDP state from a checkpoint if needed, or resets to 0.
-    // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)].
+    // token to evaluate for logits). Restores GDP state from a checkpoint (or restores a parked
+    // conversation from host RAM when --conversation-cache-mib > 0), or resets to 0.
+    // Returns the number of reused prefix tokens P in [0, max(0, prompt_len - 1)], or -1 on fatal error.
     int reuse_prefix(const int* token_ids, int prompt_len, std::string& err);
 
     // Process a batch of tokens (prefill chunk or single decode token).
@@ -349,9 +428,11 @@ public:
 
     bool has_mmproj() const;
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const;
+                           int& out_tokens, std::string& err,
+                           const std::function<bool()>& cancel_fn = {}) const;
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const;
+                          int& out_tokens, std::string& err,
+                          const std::function<bool()>& cancel_fn = {}) const;
 
     // Optional MTP draft + target verification step (when load_mtp=true).
     // Given the last accepted token id and the trunk's final normalized hidden state (saved internally),
@@ -384,6 +465,9 @@ private:
                             std::string& err);
 
     struct Impl;
+    bool capture_live_checkpoint(void* out_cp_ptr);
+    bool restore_checkpoint_gdp(const void* cp_ptr, size_t* h2d_bytes_out, std::string& err);
+    bool park_live_locked(const void* protect_ptr);
     std::unique_ptr<Impl> impl_;
     NcConfig cfg_;
     NcEngineOpts opts_;

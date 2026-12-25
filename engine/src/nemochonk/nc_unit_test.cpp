@@ -3369,6 +3369,86 @@ static bool test_kv_ssd_spill_e12() {
     return ok;
 }
 
+static bool test_conv_cache_policy() {
+    bool ok = true;
+
+    // 1. DSA KV layer byte sizing (head_dim=256, dsa_head_dim=128)
+    ok &= (nc_conv_dsa_layer_bytes(0, 256, 128, NcKvType::BF16) == 0);
+    // BF16: 2 * (256*2) + 128*2 = 1280 B/tok
+    ok &= (nc_conv_dsa_layer_bytes(1024, 256, 128, NcKvType::BF16) == 1024ull * 1280ull);
+    // Q8_0: 2 * (256/32 * 34) + 256 = 544 + 256 = 800 B/tok (verify against nc_kv_row_bytes)
+    ok &= (nc_conv_dsa_layer_bytes(1024, 256, 128, NcKvType::Q8_0) ==
+           1024ull * (2 * nc_kv_row_bytes(256, NcKvType::Q8_0) + 256ull));
+    ok &= (nc_conv_dsa_layer_bytes(1024, 256, 128, NcKvType::Q4_0) ==
+           1024ull * (2 * nc_kv_row_bytes(256, NcKvType::Q4_0) + 256ull));
+
+    // 2. GDP checkpoint sizing for NemoChonk Nano-95B config (32 GDP layers)
+    NcConfig cfg;
+    cfg.num_gdp_layers = 32;
+    const size_t gdp_b = nc_conv_gdp_ckpt_bytes(cfg);
+    ok &= (gdp_b > 20ull * 1024 * 1024 && gdp_b < 50ull * 1024 * 1024);
+
+    // 3. Supersede policy (#10551):
+    //    - strict prefix of full tokens -> supersede
+    //    - thinking-stripped follow-up (Turn 2 shorter than Turn 1, matching prompt_len) -> supersede
+    //    - sibling conversation sharing only system prompt (< prompt_len) -> keep both!
+    std::vector<int> sys = {1, 17, 100, 101, 102, 18};               // 6 tokens
+    std::vector<int> turn1_prompt = sys;
+    turn1_prompt.insert(turn1_prompt.end(), {3, 200, 201, 4});       // 10 tokens (prompt_len=10)
+    std::vector<int> turn1_full = turn1_prompt;
+    turn1_full.insert(turn1_full.end(), {34, 900, 901, 902, 903, 904, 35, 500, 501, 2}); // 20 tokens (long [THINK])
+
+    std::vector<int> turn2_same_extend = turn1_full;
+    turn2_same_extend.insert(turn2_same_extend.end(), {3, 202, 4, 502}); // 24 tokens (strict full prefix)
+    ok &= nc_conv_should_supersede(turn1_full, (int)turn1_prompt.size(), turn2_same_extend);
+
+    std::vector<int> turn2_stripped_shorter = turn1_prompt;
+    turn2_stripped_shorter.insert(turn2_stripped_shorter.end(), {500, 501, 2, 3, 202, 4, 502}); // 17 < 20 tokens!
+    ok &= nc_conv_should_supersede(turn1_full, (int)turn1_prompt.size(), turn2_stripped_shorter);
+
+    std::vector<int> conv_b_same_sys = sys;
+    conv_b_same_sys.insert(conv_b_same_sys.end(), {3, 300, 301, 4, 600, 601, 2}); // diverges at token 7 < prompt_len=10
+    ok &= !nc_conv_should_supersede(turn1_full, (int)turn1_prompt.size(), conv_b_same_sys);
+
+    // Exact same tokens is handled by dedup, not supersede
+    ok &= !nc_conv_should_supersede(turn1_full, (int)turn1_prompt.size(), turn1_full);
+
+    // 4. LRU victim selection with protected restore target
+    struct FakeSlot { uint64_t last_used; };
+    std::vector<std::unique_ptr<FakeSlot>> slots;
+    slots.push_back(std::make_unique<FakeSlot>(FakeSlot{10})); // oldest
+    slots.push_back(std::make_unique<FakeSlot>(FakeSlot{30}));
+    slots.push_back(std::make_unique<FakeSlot>(FakeSlot{20})); // second oldest
+    ok &= (nc_conv_select_lru_victim(slots, static_cast<const FakeSlot*>(nullptr)) == 0);
+    ok &= (nc_conv_select_lru_victim(slots, slots[0].get()) == 2); // skips protected oldest!
+    slots.resize(1);
+    ok &= (nc_conv_select_lru_victim(slots, slots[0].get()) == slots.size()); // none evictable
+
+    std::printf("[%s] Host-RAM conversation slot cache policy (sizing, #10551 supersede, protected LRU): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
+static bool test_mmproj_cpu_threads_policy() {
+    bool ok = true;
+    // Explicit --mmproj-threads wins over serve/server.py NCXV_THREADS
+    ok &= (nc_mmproj_cpu_select_threads(16, nullptr, "22", 32) == 16);
+    // STRATA_MMPROJ_THREADS overrides both --mmproj-threads and NCXV_THREADS
+    ok &= (nc_mmproj_cpu_select_threads(16, "12", "22", 32) == 12);
+    // When --mmproj-threads is auto (0), NCXV_THREADS (serve/server.py v0.2.45+ 70% cap) is honored
+    ok &= (nc_mmproj_cpu_select_threads(0, nullptr, "22", 32) == 22);
+    // Auto fallback without env caps at min(16, 70% of hw)
+    ok &= (nc_mmproj_cpu_select_threads(0, nullptr, nullptr, 32) == 16);
+    ok &= (nc_mmproj_cpu_select_threads(0, nullptr, nullptr, 16) == 11);
+    ok &= (nc_mmproj_cpu_select_threads(0, nullptr, nullptr, 1) == 1);
+    // Clamped to hardware concurrency and ignores non-positive/invalid env values
+    ok &= (nc_mmproj_cpu_select_threads(32, "0", "bad", 8) == 8);
+    ok &= (nc_mmproj_cpu_select_threads(0, "abc", "6", 8) == 6);
+    std::printf("[%s] CPU mmproj thread selection (STRATA_MMPROJ_THREADS > CLI > NCXV_THREADS > 70%% cap): %s\n",
+                ok ? "PASS/CHECK" : "FAIL", ok ? "OK" : "FAIL");
+    return ok;
+}
+
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
@@ -3421,6 +3501,8 @@ int main() {
     ok &= test_iq1s_codec_parity();
     ok &= test_gdp_recurrence_block_11642();
     ok &= test_kv_ssd_spill_e12();
+    ok &= test_conv_cache_policy();
+    ok &= test_mmproj_cpu_threads_policy();
     std::printf("ALL UNIT TESTS: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

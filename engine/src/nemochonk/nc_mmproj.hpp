@@ -2,6 +2,7 @@
 #pragma once
 
 #include "nc_gguf.hpp"
+#include "nc_mmproj_cpu.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -13,6 +14,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -69,22 +71,7 @@ __global__ void k_mmproj_softmax_rows(float* __restrict__ scores, int N, float s
 }
 #endif
 
-struct NcMmprojConfig {
-    std::string projector_type = "pixtral";
-    int projection_dim = 3072;
-    int image_size = 1540;
-    int patch_size = 14;
-    int hidden_size = 2048;
-    int ffn_size = 6144;
-    int block_count = 30;
-    int head_count = 16;
-    int spatial_merge_size = 2;
-    float norm_eps = 1e-5f;
-    float rope_freq_base = 10000.0f;
-    bool use_silu = true;
-    float image_mean[3] = {0.48145467f, 0.45782751f, 0.40821072f};
-    float image_std[3]  = {0.26862955f, 0.26130259f, 0.27577710f};
-};
+// NcMmprojConfig is defined in nc_mmproj_cpu.hpp (shared by GPU and CPU encoders).
 
 inline bool parse_mmproj_config(const NcGgufDir& gguf, NcMmprojConfig& cfg, std::string& err) {
     auto get_i = [&](const char* k, int def) -> int {
@@ -141,15 +128,31 @@ public:
     ~NcMmprojEncoder() { unload(); }
 
     bool is_loaded() const { return loaded_; }
+    bool is_cpu() const { return cpu_mode_; }
+    const char* cpu_isa_name() const { return cpu_eng_ ? cpu_eng_->isa_name() : "gpu"; }
     const NcMmprojConfig& config() const { return cfg_; }
 
-    bool load(const std::string& path, int cuda_dev, std::string& err) {
+    bool load(const std::string& path, int cuda_dev, std::string& err,
+              bool cpu_mode = false, int cpu_threads = 0) {
         unload();
         cuda_dev_ = cuda_dev;
+        cpu_mode_ = cpu_mode;
         if (!gguf_.open(path, err)) return false;
         if (!parse_mmproj_config(gguf_, cfg_, err)) { gguf_.close(); return false; }
 
-        // Preload small F32 vectors (norms, patch_embd, img_break); stream quantized block weights on demand
+        if (cpu_mode_) {
+            cpu_eng_ = std::make_unique<NcMmprojCpuEngine>();
+            if (!cpu_eng_->load(gguf_, cfg_, cpu_threads, err)) {
+                cpu_eng_.reset();
+                gguf_.close();
+                return false;
+            }
+            gguf_.close();  // all weights are packed in host RAM; release file handle
+            loaded_ = true;
+            return true;
+        }
+
+        // GPU path: preload small F32 vectors (norms, patch_embd, img_break); stream quantized block weights on demand
         if (!gguf_.read_tensor_f32("v.patch_embd.weight", patch_embd_, err)) return false;
         if (!gguf_.read_tensor_f32("v.pre_ln.weight", pre_ln_, err)) return false;
         if (!gguf_.read_tensor_f32("mm.input_norm.weight", mm_input_norm_, err)) return false;
@@ -170,6 +173,8 @@ public:
 
     void unload() {
         loaded_ = false;
+        cpu_mode_ = false;
+        if (cpu_eng_) { cpu_eng_->unload(); cpu_eng_.reset(); }
         gguf_.close();
         patch_embd_.clear();
         pre_ln_.clear();
@@ -181,20 +186,24 @@ public:
     }
 
     bool encode_image_file(const std::string& path, std::vector<uint16_t>& out_bf16,
-                           int& out_tokens, std::string& err) const {
+                           int& out_tokens, std::string& err,
+                           const std::function<bool()>& cancel_fn = {}) const {
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
         int w = 0, h = 0, ch = 0;
         uint8_t* rgb = stbi_load(path.c_str(), &w, &h, &ch, 3);
         if (!rgb) {
             err = "failed to decode image file: " + path;
             return false;
         }
-        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+        bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err, cancel_fn);
         stbi_image_free(rgb);
         return ok;
     }
 
     bool encode_image_url(const std::string& url, std::vector<uint16_t>& out_bf16,
-                          int& out_tokens, std::string& err) const {
+                          int& out_tokens, std::string& err,
+                          const std::function<bool()>& cancel_fn = {}) const {
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
         if (url.rfind("data:image/", 0) == 0) {
             size_t comma = url.find(',');
             if (comma == std::string::npos) { err = "invalid data URI image"; return false; }
@@ -202,7 +211,7 @@ public:
             int w = 0, h = 0, ch = 0;
             uint8_t* rgb = stbi_load_from_memory(raw.data(), (int)raw.size(), &w, &h, &ch, 3);
             if (!rgb) { err = "failed to decode base64 image"; return false; }
-            bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err);
+            bool ok = encode_rgb(rgb, w, h, out_bf16, out_tokens, err, cancel_fn);
             stbi_image_free(rgb);
             return ok;
         }
@@ -211,9 +220,14 @@ public:
     }
 
     bool encode_rgb(const uint8_t* rgb, int src_w, int src_h,
-                    std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err) const {
+                    std::vector<uint16_t>& out_bf16, int& out_tokens, std::string& err,
+                    const std::function<bool()>& cancel_fn = {}) const {
         if (!loaded_) { err = "mmproj encoder not loaded"; return false; }
         if (!rgb || src_w <= 0 || src_h <= 0) { err = "invalid RGB image"; return false; }
+        if (cancel_fn && cancel_fn()) { err = "cancelled"; return false; }
+        if (cpu_mode_ && cpu_eng_) {
+            return cpu_eng_->encode_rgb(rgb, src_w, src_h, out_bf16, out_tokens, err, cancel_fn);
+        }
 
         const int unit = cfg_.patch_size * cfg_.spatial_merge_size;
         // Image preparation as the Pixtral preprocessor config describes it (bicubic): cap the longest edge at image_size,
@@ -625,9 +639,11 @@ private:
     }
 
     bool loaded_ = false;
+    bool cpu_mode_ = false;
     int cuda_dev_ = 0;
     NcMmprojConfig cfg_;
     NcGgufDir gguf_;
+    std::unique_ptr<NcMmprojCpuEngine> cpu_eng_;
     std::vector<float> patch_embd_, pre_ln_, mm_input_norm_, mm_patch_merger_, img_break_;
     std::vector<std::vector<float>> ln1_, ln2_;
 };
